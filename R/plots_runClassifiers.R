@@ -98,8 +98,8 @@ upset.plot <- function(data.obj) {
 #'
 #' @details
 #' The function extracts model performance metrics from `data.obj@performances`, separating
-#' tuning (`tuning_metrics`) and final fitting (`final_metrics`) performances. Metrics such as
-#' accuracy, F1-score, precision, and recall are visualized using grouped bar plots.
+#' tuning (`tuning_metrics`) and final fitting (`final_metrics`) performances. All the
+#' metrics they contain are visualized using grouped bar plots.
 #'
 #' The bars are colored differently for tuning and fitting phases.
 #' The models are displayed on the y-axis, while their performance scores are shown on the x-axis.
@@ -141,14 +141,24 @@ performances.plot <- function(data.obj) {
 
     performances <- rbind(tuning_performances, fit_performances)
 
-    # rename accuracy to Accuracy brier_class to Brier score and roc_auc to AUC
+    # One facet per metric in the data; metrics without a label keep their yardstick name
+    metric_labels <- c(
+        accuracy = "Accuracy", bal_accuracy = "Balanced Accuracy", f_meas = "F1-Score",
+        mcc = "MCC", mn_log_loss = "Log Loss", precision = "Precision", recall = "Recall",
+        roc_auc = "ROC AUC"
+    )
+    metric_names <- sort(unique(performances$metric))
     performances$metric <- factor(performances$metric,
-        levels = c("accuracy", "f_meas", "precision", "recall"),
-        labels = c("Accuracy", "F1-Score", "Precision", "Recall")
+        levels = metric_names,
+        labels = ifelse(metric_names %in% names(metric_labels), metric_labels[metric_names], metric_names)
     )
     performances$type <- factor(performances$type, levels = c("Fitting", "Tuning"))
 
     fill_colors <- c("Tuning" = "#8d96a3", "Fitting" = "#2e4057")
+
+    # Metrics such as log loss can exceed 1; on a shared axis they would
+    # compress the other facets
+    facet_scales <- if (any(performances$mean > 1, na.rm = TRUE)) "free" else "fixed"
 
     p <- ggplot(performances, aes(x = model, y = mean, fill = type)) +
         geom_bar(stat = "identity", position = "dodge", alpha = 0.9, color = "black", width = 0.5, linewidth = 0.3) +
@@ -169,7 +179,7 @@ performances.plot <- function(data.obj) {
             #     panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5),
             #     plot.title = element_text(size = 18, hjust = 0.5)
         ) +
-        facet_wrap(~metric) # , scales = "free_y")
+        facet_wrap(~metric, scales = facet_scales)
 
     return(p)
 }

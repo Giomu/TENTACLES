@@ -323,3 +323,130 @@ test_that("check_required_pkgs passes when every package is installed", {
 
   expect_invisible(check_required_pkgs(c("pls", "mars"), "infgain"))
 })
+
+test_that("build_metric_set keeps the yardstick names and puts the selection metric first", {
+  # tune_bayes, tune_sim_anneal and racing optimize the first metric of the set
+  ms <- build_metric_set(c("accuracy", "recall", "roc_auc"), "roc_auc")
+  expect_named(attr(ms, "metrics"), c("roc_auc", "accuracy", "recall"))
+})
+
+test_that("availableMetrics lists metrics that work with two classes", {
+  am <- availableMetrics()
+  expect_named(am, c("metric", "computed_from", "best"))
+  row <- function(name) unlist(am[am$metric == name, -1], use.names = FALSE)
+  expect_equal(row("bal_accuracy"), c("class", "higher"))
+  expect_equal(row("roc_auc"), c("probability", "higher"))
+  expect_equal(row("mn_log_loss"), c("probability", "lower"))
+
+  # Every listed metric can be computed; the event is well predicted here
+  withr::local_seed(1)
+  data <- data.frame(class = factor(rep(c("0", "1"), c(30, 18))), x = rnorm(48))
+  data$x <- data$x + (data$class == "1")
+  fit <- parsnip::fit(workflows::workflow(class ~ x, parsnip::logistic_reg()), data = data)
+  res <- predict_and_score(fit, "m", data, build_metric_set(am$metric, "accuracy"))
+  expect_setequal(res$metrics$.metric, am$metric)
+  expect_false(anyNA(res$metrics$.estimate))
+})
+
+test_that("build_metric_set points to availableMetrics when a metric is not available", {
+  expect_error(build_metric_set("auc", "auc"), "availableMetrics()", fixed = TRUE)
+  expect_error(build_metric_set("accuracy", "roc_auc"), "availableMetrics()", fixed = TRUE)
+  # Multiclass only
+  expect_error(build_metric_set("roc_aunp", "roc_aunp"), "roc_aunp")
+})
+
+test_that("build_metric_set aborts on invalid metrics", {
+  expect_error(build_metric_set(c("accuracy", "not_a_metric"), "accuracy"), "not_a_metric")
+  # Exported by yardstick, but not classification metrics
+  expect_error(build_metric_set("rmse", "rmse"), "rmse")
+  expect_error(build_metric_set("metric_set", "metric_set"), "metric_set")
+  expect_error(build_metric_set(character(), "accuracy"), "at least one")
+})
+
+test_that("runClassifiers aborts when metric is not one of metrics", {
+  expect_error(
+    runClassifiers(make_tricky_pp(), models = "rand_forest", selector.recipes = "base", metric = "roc_auc"),
+    "must be one of"
+  )
+})
+
+test_that("runClassifiers aborts when finetune is needed but not installed", {
+  local_mocked_bindings(is_installed = function(pkg) pkg != "finetune")
+  expect_error(
+    runClassifiers(make_tricky_pp(),
+                   models = "rand_forest", selector.recipes = "base",
+                   tuning.method = "tune_race_anova"),
+    "finetune",
+    class = "tentacles_missing_packages"
+  )
+})
+
+test_that("tuning_control uses the case (second level) as the event for every tuning method", {
+  expect_equal(tuning_control("tune_grid")$event_level, "second")
+  expect_equal(tuning_control("tune_bayes")$event_level, "second")
+  skip_if_not_installed("finetune")
+  expect_equal(tuning_control("tune_race_anova")$event_level, "second")
+  expect_equal(tuning_control("tune_race_win_loss")$event_level, "second")
+  expect_equal(tuning_control("tune_sim_anneal")$event_level, "second")
+})
+
+test_that("predict_and_score uses the case as the event and its probability", {
+  withr::local_seed(1)
+  data <- data.frame(class = factor(rep(c("0", "1"), c(30, 18))), x = rnorm(48))
+  data$x <- data$x + (data$class == "1")
+  wf <- workflows::workflow(class ~ x, parsnip::logistic_reg())
+  fit <- parsnip::fit(wf, data = data)
+
+  res <- predict_and_score(fit, "m", data, build_metric_set(c("recall", "precision", "roc_auc"), "roc_auc"))
+  value <- function(metric) res$metrics$.estimate[res$metrics$.metric == metric]
+  pred <- res$predictions
+
+  expect_equal(value("recall"), mean(pred$.pred_class[pred$class == "1"] == "1"))
+  expect_equal(value("precision"), mean(pred$class[pred$.pred_class == "1"] == "1"))
+  # AUC = probability that a case scores above a control
+  cases <- pred$.pred_1[pred$class == "1"]
+  controls <- pred$.pred_0[pred$class == "0"]
+  expect_equal(value("roc_auc"), mean(outer(cases, 1 - controls, ">")))
+
+  # Class metrics alone leave the predictions as they were
+  res <- predict_and_score(fit, "m", data, build_metric_set("accuracy", "accuracy"))
+  expect_named(res$predictions, c(".pred_class", "class", "ID", "model"))
+})
+
+test_that("runClassifiers tunes, selects and scores with metrics other than the default ones", {
+  metrics <- c("accuracy", "roc_auc", "bal_accuracy", "mn_log_loss")
+  rc <- runClassifiers(make_tricky_pp(),
+                       models = "decision_tree", selector.recipes = "base",
+                       n = 2, v = 3, nsim = 1, metric = "roc_auc", metrics = metrics,
+                       filter = FALSE, plot = FALSE, parallel = FALSE
+  )
+
+  expect_setequal(rc@performances$tuning_metrics$.metric, metrics)
+  expect_setequal(rc@performances$final_metrics$.metric, metrics)
+})
+
+test_that("runClassifiers computes the tuning metrics with the case as the event", {
+  run <- function(pp) {
+    rc <- runClassifiers(pp,
+                         models = "decision_tree", selector.recipes = "base",
+                         n = 2, v = 3, nsim = 1, metrics = c("accuracy", "recall", "spec"),
+                         filter = FALSE, plot = FALSE, parallel = FALSE
+    )
+    tm <- rc@performances$tuning_metrics
+    stats::setNames(tm$mean, tm$.metric)
+  }
+  pp <- make_tricky_pp()
+  case <- run(pp)
+
+  # The order of the levels in the input does not change the event
+  reversed <- pp
+  reversed@processed$adjusted.data$class <- factor(pp@processed$adjusted.data$class, levels = c("1", "0"))
+  expect_equal(run(reversed), case)
+
+  # With the control as the event, recall and specificity trade places
+  local_mocked_bindings(tuning_control = function(tuning.method) tune::control_grid(event_level = "first"))
+  control <- run(pp)
+  expect_equal(control[["recall"]], case[["spec"]])
+  expect_equal(control[["spec"]], case[["recall"]])
+  expect_false(isTRUE(all.equal(case[["recall"]], case[["spec"]])))
+})

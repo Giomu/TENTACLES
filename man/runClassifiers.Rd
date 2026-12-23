@@ -15,6 +15,7 @@ runClassifiers(
   boruta.maxRuns = 100,
   selector.threshold = 0.95,
   metric = "accuracy",
+  metrics = c("accuracy", "precision", "recall", "f_meas"),
   nsim = 2,
   filter = TRUE,
   seed = 123,
@@ -98,7 +99,14 @@ Some models and selectors need packages that are suggested, not installed with T
 
 \item{selector.threshold}{Threshold parameter used for feature selection (Applied on "roc", "infgain", "mrmr", "corr" selectors).}
 
-\item{metric}{A character string specifying the metric to be used for tuning.}
+\item{metric}{A character string specifying the metric used to select the best hyperparameters of
+each model. It must be one of \code{metrics}. Default is \code{"accuracy"}.}
+
+\item{metrics}{A character vector with the names of the yardstick classification metrics to compute
+during tuning and on the final fit, e.g. \code{"roc_auc"}, \code{"bal_accuracy"}, \code{"mcc"} or
+\code{"mn_log_loss"}. Default is \code{c("accuracy", "precision", "recall", "f_meas")}. Class 1 (the
+case) is the event. Run \code{\link{availableMetrics}()} to list the available metrics. See the
+section on imbalanced classes.}
 
 \item{nsim}{An integer specifying the number of simulations for the permutation-based VIP.}
 
@@ -143,6 +151,15 @@ Then, the function tunes and fits the models using the specified tuning method.
 Finally it computes the variable importances for each model using the permutation-based VIP,
 when the direct VIP computation fails.
 }
+\section{Imbalanced classes}{
+
+A model that predicts the majority class for every sample has an accuracy equal to the proportion
+of that class, so selecting by \code{"accuracy"} can prefer it to models that discriminate. The same
+model scores 0.5 with \code{"roc_auc"} and \code{"bal_accuracy"}, whatever the class proportions.
+\code{"mcc"} is undefined (\code{NA}) for it, and folds with \code{NA} are left out of the
+mean over folds, so a model that is constant in most folds can still rank high.
+}
+
 \examples{
 \dontrun{
 rc <- runClassifiers(preProcess.obj,
