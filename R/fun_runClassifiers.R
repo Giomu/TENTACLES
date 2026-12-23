@@ -122,6 +122,110 @@ check_required_pkgs <- function(models, selectors, call = parent.frame()) {
   )
 }
 
+#' List the metrics available in runClassifiers
+#'
+#' Lists the names accepted by the \code{metrics} and \code{metric} arguments of
+#' \code{\link{runClassifiers}}: the classification metrics of the installed version of the
+#' yardstick package that work with two classes.
+#'
+#' @return A data frame with one row per metric and the columns:
+#' \describe{
+#'   \item{metric}{The name to use in \code{metrics} and \code{metric}.}
+#'   \item{computed_from}{\code{"class"} if the metric uses the predicted classes, or
+#'     \code{"probability"} if it uses the predicted probabilities and so needs no cutoff.}
+#'   \item{best}{\code{"higher"} or \code{"lower"}: which values are better.}
+#' }
+#' The help page of each metric is in yardstick, e.g. \code{?yardstick::bal_accuracy}.
+#'
+#' @examples
+#' availableMetrics()
+#'
+#' @export
+availableMetrics <- function() {
+  # sort() with the radix method does not depend on the locale
+  metric <- sort(getNamespaceExports("yardstick"), method = "radix")
+  # roc_aunp and roc_aunu need three or more classes
+  metric <- setdiff(metric, c("roc_aunp", "roc_aunu"))
+  funs <- lapply(metric, getExportedValue, ns = "yardstick")
+  keep <- vapply(funs, inherits, c("class_metric", "prob_metric"), FUN.VALUE = logical(1))
+  funs <- funs[keep]
+  from_prob <- vapply(funs, inherits, "prob_metric", FUN.VALUE = logical(1))
+  direction <- vapply(funs, attr, "direction", FUN.VALUE = character(1))
+  data.frame(
+    metric = metric[keep],
+    computed_from = ifelse(from_prob, "probability", "class"),
+    best = ifelse(direction == "minimize", "lower", "higher")
+  )
+}
+
+# Build the yardstick metric set used for tuning and for the final metrics.
+# `metric` goes first because tune_bayes, tune_sim_anneal and the racing methods
+# optimize the first metric of the set.
+build_metric_set <- function(metrics, metric, call = parent.frame()) {
+  hint <- c("i" = "Run {.code availableMetrics()} to see the available metrics.")
+  if (!is.character(metrics) || length(metrics) == 0) {
+    cli::cli_abort(c("{.arg metrics} must be a character vector with at least one metric name.", hint), call = call)
+  }
+  invalid <- setdiff(metrics, availableMetrics()$metric)
+  if (length(invalid) > 0) {
+    cli::cli_abort(c("Metric{?s} not available in {.arg metrics}: {.val {invalid}}.", hint), call = call)
+  }
+  if (!is.character(metric) || length(metric) != 1 || !metric %in% metrics) {
+    cli::cli_abort(
+      c("The selected metric {.val {metric}} is not available. {.arg metric} must be one of {.arg metrics}: {.val {metrics}}.",
+        "i" = "To select models by another metric, add it to {.arg metrics}.",
+        hint),
+      call = call
+    )
+  }
+
+  # Pass yardstick::<name> calls, not the functions: metric_set() takes the
+  # metric names from the expressions, and select_best() looks them up
+  metric_calls <- lapply(union(metric, metrics), function(name) {
+    call("::", quote(yardstick), as.name(name))
+  })
+  do.call(yardstick::metric_set, metric_calls)
+}
+
+# Control object of a tuning method, with the second class level ("1", the case)
+# as the event
+tuning_control <- function(tuning.method) {
+  switch(tuning.method,
+    tune_grid = tune::control_grid(event_level = "second"),
+    tune_bayes = tune::control_bayes(event_level = "second"),
+    tune_race_anova = ,
+    tune_race_win_loss = finetune::control_race(event_level = "second"),
+    tune_sim_anneal = finetune::control_sim_anneal(event_level = "second")
+  )
+}
+
+# Predict `data` with a fitted workflow and compute the metrics. Class
+# probabilities are predicted only when a metric needs them.
+predict_and_score <- function(model, model_name, data, metric_set) {
+  needs_prob <- any(vapply(attr(metric_set, "metrics"), inherits, "prob_metric", FUN.VALUE = logical(1)))
+  preds <- stats::predict(model, new_data = data)
+  if (needs_prob) {
+    preds <- cbind(preds, stats::predict(model, new_data = data, type = "prob"))
+  }
+  predictions <- data.frame(
+    preds,
+    class = data$class,
+    ID = row.names(data),
+    model = model_name
+  )
+  args <- list(
+    predictions,
+    truth = quote(class), estimate = quote(.pred_class), event_level = "second"
+  )
+  if (needs_prob) {
+    # Probability of the event, i.e. of the second class level
+    args <- c(args, as.name(paste0(".pred_", levels(data$class)[2])))
+  }
+  metrics <- do.call(metric_set, args)
+  metrics$model <- model_name
+  list(predictions = predictions, metrics = metrics)
+}
+
 # Create model specifications
 create_model_specs <- function() {
   list(
@@ -281,7 +385,7 @@ create_dynamic_workflow_sets <- function(models, selector.recipes, data, downsam
 # Helper function to tune and fit models
 tune_and_fit <- function(
     models, selector.recipes,
-    tuning.method, n, metric, train_resamples, data, downsample, boruta.maxRuns, selector.threshold) {
+    tuning.method, n, metric, metric_set, train_resamples, data, downsample, boruta.maxRuns, selector.threshold) {
   # Create dynamic workflow sets
   tune_workflows <- create_dynamic_workflow_sets(models, selector.recipes, data = data, downsample = downsample, boruta.maxRuns = boruta.maxRuns, selector.threshold = selector.threshold)
 
@@ -293,9 +397,8 @@ tune_and_fit <- function(
         fn = tuning.method,
         resamples = train_resamples,
         grid = n,
-        metrics = yardstick::metric_set(
-          yardstick::accuracy, yardstick::precision, yardstick::recall, yardstick::f_meas
-        ),
+        metrics = metric_set,
+        control = tuning_control(tuning.method),
         verbose = TRUE
       )
   } else if (tuning.method %in% c("tune_bayes", "tune_sim_anneal")) {
@@ -304,9 +407,8 @@ tune_and_fit <- function(
         fn = tuning.method,
         resamples = train_resamples,
         iter = n,
-        metrics = yardstick::metric_set(
-          yardstick::accuracy, yardstick::precision, yardstick::recall, yardstick::f_meas
-        ),
+        metrics = metric_set,
+        control = tuning_control(tuning.method),
         verbose = TRUE
       )
   } else {
@@ -431,29 +533,12 @@ tune_and_fit <- function(
   ))
   tuning_metrics <- tuning_metrics[tuning_metrics$wflow_id %in% fit_ids, ]
 
-  # Define metrics to compute on test set
-  multi_met <- yardstick::metric_set(
-    yardstick::accuracy, yardstick::f_meas,
-    yardstick::precision, yardstick::recall
-  )
   # Compute predictions and metrics only for fitted models
   results <- lapply(seq_along(last_fit_results), function(i) {
     model <- last_fit_results[[i]]
     model_name <- names(last_fit_results)[i]
     tryCatch({
-      # Prediction step
-      preds <- stats::predict(model, new_data = data)
-      predictions <- data.frame(
-        preds,
-        class = data$class,
-        ID = row.names(data),
-        model = model_name
-      )
-      # Calculate metrics using multi_met()
-      metrics <- multi_met(predictions, truth = class, estimate = .pred_class)
-      metrics$model <- model_name
-      # Return a list with predictions and metrics
-      list(predictions = predictions, metrics = metrics)
+      predict_and_score(model, model_name, data, metric_set)
     }, error = function(e) {
       cli::cli_alert_warning("Model {model_name} failed during prediction or metric calculation: {conditionMessage(e)}")
       NULL
@@ -647,7 +732,13 @@ calculate_vip <- function(last_fit_results, test_x, test_y, n_sim, parallel = pa
 #' @param v An integer specifying the number of folds for the cross-validation during the hyperparameters tuning.
 #' @param boruta.maxRuns maxRuns parameter to pass to boruta feature selector when it is selected.
 #' @param selector.threshold Threshold parameter used for feature selection (Applied on "roc", "infgain", "mrmr", "corr" selectors).
-#' @param metric A character string specifying the metric to be used for tuning.
+#' @param metric A character string specifying the metric used to select the best hyperparameters of
+#' each model. It must be one of \code{metrics}. Default is \code{"accuracy"}.
+#' @param metrics A character vector with the names of the yardstick classification metrics to compute
+#' during tuning and on the final fit, e.g. \code{"roc_auc"}, \code{"bal_accuracy"}, \code{"mcc"} or
+#' \code{"mn_log_loss"}. Default is \code{c("accuracy", "precision", "recall", "f_meas")}. Class 1 (the
+#' case) is the event. Run \code{\link{availableMetrics}()} to list the available metrics. See the
+#' section on imbalanced classes.
 #' @param nsim An integer specifying the number of simulations for the permutation-based VIP.
 #' @param seed An integer specifying the seed for reproducibility.
 #' @param filter A logical specifying whether to filter genes not annotated in the GO and KEGG databases.
@@ -683,6 +774,13 @@ calculate_vip <- function(last_fit_results, test_x, test_y, n_sim, parallel = pa
 #' Finally it computes the variable importances for each model using the permutation-based VIP,
 #' when the direct VIP computation fails.
 #'
+#' @section Imbalanced classes:
+#' A model that predicts the majority class for every sample has an accuracy equal to the proportion
+#' of that class, so selecting by \code{"accuracy"} can prefer it to models that discriminate. The same
+#' model scores 0.5 with \code{"roc_auc"} and \code{"bal_accuracy"}, whatever the class proportions.
+#' \code{"mcc"} is undefined (\code{NA}) for it, and folds with \code{NA} are left out of the
+#' mean over folds, so a model that is constant in most folds can still rank high.
+#'
 #' @import baguette
 #' @import rules
 #' @import nnet
@@ -706,6 +804,7 @@ runClassifiers <- function(
     tuning.method = "tune_grid", n = 5, v = 3,
     boruta.maxRuns = 100, selector.threshold = 0.95,
     metric = "accuracy",
+    metrics = c("accuracy", "precision", "recall", "f_meas"),
     nsim = 2, filter = TRUE, seed = 123, downsample = FALSE, plot = TRUE,
     parallel = FALSE
     ) {
@@ -773,15 +872,8 @@ runClassifiers <- function(
   check_required_pkgs(models, selector.recipes)
   invisible(lapply(required_model_pkgs(models, selector.recipes), loadNamespace))
 
-  # Define available performance metrics for tuning
-  available_metrics <- c("accuracy", "precision", "recall", "f_meas")
-
-  # Validate if the selected metric is supported
-  if (!metric %in% available_metrics) {
-    cli::cli_abort(
-      "The selected metric '{metric}' is not available. Please choose one of: {toString(available_metrics)}"
-    )
-  }
+  # Validate the metrics and build the set computed for tuning and final fit
+  metric_set <- build_metric_set(metrics, metric)
 
   # Define available tuning methods
   available_tuning_methods <- c(
@@ -792,6 +884,16 @@ runClassifiers <- function(
   if (!tuning.method %in% available_tuning_methods) {
     cli::cli_abort(
       "The selected tuning.method '{tuning.method}' is not available. Please choose one of: {toString(available_tuning_methods)}"
+    )
+  }
+
+  # Racing and simulated annealing come from finetune, which is in Suggests
+  if (tuning.method %in% c("tune_race_anova", "tune_race_win_loss", "tune_sim_anneal") &&
+      !is_installed("finetune")) {
+    cli::cli_abort(
+      c("{.arg tuning.method} {.val {tuning.method}} needs {.pkg finetune}, which is not installed.",
+        "i" = "Install it with {.code install.packages(\"finetune\")}."),
+      class = "tentacles_missing_packages"
     )
   }
 
@@ -822,6 +924,9 @@ runClassifiers <- function(
       }
 
       data <- preProcess.obj@processed$adjusted.data
+      # The case (1) must be the second level, which is the event for the metrics
+      # and the permutation VIP. A factor given as c("1", "0") keeps that order.
+      data$class <- factor(data$class, levels = sort(levels(data$class)))
 
       # Use syntactic ASCII names internally: names like "HLA-B" or "C18:1"
       # break formula-based selectors and some engines. feature.map maps them
@@ -840,6 +945,7 @@ runClassifiers <- function(
         tuning.method = tuning.method,
         n = n,
         metric = metric,
+        metric_set = metric_set,
         train_resamples = train_resamples,
         data = data,
         downsample = downsample,

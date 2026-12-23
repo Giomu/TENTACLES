@@ -19,8 +19,8 @@ of different models during tuning and final fitting stages.
 }
 \details{
 The function extracts model performance metrics from `data.obj@performances`, separating
-tuning (`tuning_metrics`) and final fitting (`final_metrics`) performances. Metrics such as
-accuracy, F1-score, precision, and recall are visualized using grouped bar plots.
+tuning (`tuning_metrics`) and final fitting (`final_metrics`) performances. All the
+metrics they contain are visualized using grouped bar plots.
 
 The bars are colored differently for tuning and fitting phases.
 The models are displayed on the y-axis, while their performance scores are shown on the x-axis.

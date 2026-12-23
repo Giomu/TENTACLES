@@ -74,6 +74,7 @@ Imports:
 Suggests: 
     bonsai,
     earth,
+    finetune,
     FSelectorRcpp,
     knitr,
     lightgbm,
